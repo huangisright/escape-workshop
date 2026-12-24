@@ -28,6 +28,8 @@ var DEFAULT_SETTINGS = {
   teacherRoomMinutes: 15,   // 老師示範密室的預設時間
   maxPuzzleMinutes: 15,     // 每題預估時間上限（超過亮黃燈）
   maxHints: 2,              // 每題提示層數上限（超過亮黃燈）
+  maxTransforms: 2,         // 每題訊息轉譯次數上限（超過亮黃燈），0 = 不限制
+  maxChain: 2,              // 最多幾題依序串聯（超過亮黃燈），0 = 不限制
   minPuzzlesPerMember: 1,
   maxPuzzlesPerMember: 2,
   answerMaxLen: 10,         // 答案字數上限，0 = 不限制
@@ -519,6 +521,7 @@ function getWorkspace(code) {
       room: stripRow_(room),
       puzzles: puzzles.map(function (p) { return withChecks_(p, s, 'group'); }),
       roomChecks: checkRoom_(room, activeOnly_(puzzles), s, membersOfRoom_(room), false),
+      progress: progress_(room, activeOnly_(puzzles), s, membersOfRoom_(room)), // 只給自己這一組的
       editable: room.status === 'draft'
     };
   }
@@ -557,6 +560,7 @@ function studentWorkspace_(a, s) {
     room: stripRow_(room),
     puzzles: list,
     roomChecks: checkRoom_(room, activeOnly_(puzzles), s, membersOfRoom_(room), false),
+    progress: progress_(room, activeOnly_(puzzles), s, membersOfRoom_(room)), // 只給自己這一組的
     editable: room.status === 'draft',
     isLeader: room.leaderCode === a.code,
     leaderName: leader ? leader.name : '',
@@ -591,7 +595,8 @@ function blankPuzzle_(a, s) {
     author: a.role === 'teacher' || a.role === 'student' ? a.name : '', title: '', kind: '', estMinutes: '',
     steps: [{ get: '', act: '', result: '', checkpoint: '' }],
     blocks: [], answer: '', hints: [{ text: '', delaySec: s.defaultHintDelaySec }],
-    props: [], themeLink: '', scienceBasis: '', reskinCheck: '', rev: 0, deleted: false
+    props: [], themeLink: '', scienceBasis: '', reskinCheck: '',
+    transforms: '', needs: '', rev: 0, deleted: false
   };
 }
 
@@ -614,7 +619,7 @@ function newPuzzle(code) {
 }
 
 var PUZZLE_FIELDS = ['title', 'author', 'kind', 'estMinutes', 'steps', 'blocks', 'answer', 'hints',
-  'props', 'themeLink', 'scienceBasis', 'reskinCheck'];
+  'props', 'themeLink', 'scienceBasis', 'reskinCheck', 'transforms', 'needs'];
 
 function savePuzzle(code, data) {
   var a = account_(code);
@@ -898,6 +903,12 @@ function checkPuzzle_(p, s, kind, deep) {
   if (!steps.length) chk_(c, 'err', '解題步驟鏈至少要完整填一步（拿到什麼、做什麼、得到什麼）');
   else if (steps.length === 1) chk_(c, 'warn', '只有一個解題步驟，可能太簡單');
 
+  // 轉譯次數：訊息要換幾次形式才變成答案。這個欄位出現前的舊題目沒有值，不提醒
+  if (p.transforms !== undefined && s.maxTransforms > 0) {
+    if (String(p.transforms) === '') chk_(c, 'warn', '還沒填轉譯次數（訊息要換幾次形式才變成答案）');
+    else if (tooManyTransforms_(p, s)) chk_(c, 'warn', '要轉譯 ' + transformsText_(p) + '，超過 ' + s.maxTransforms + ' 次，玩家容易卡住');
+  }
+
   var blocks = p.blocks || [];
   if (!blocks.length) chk_(c, 'err', '題目內容至少要有一個區塊（文字、圖片、音檔、小遊戲或連結）');
   blocks.forEach(function (b, i) {
@@ -970,6 +981,38 @@ function checkPuzzle_(p, s, kind, deep) {
   return c;
 }
 
+function tooManyTransforms_(p, s) { return s.maxTransforms > 0 && Number(p.transforms) > s.maxTransforms; }
+function transformsText_(p) { return Number(p.transforms) >= 5 ? '5 次以上' : Number(p.transforms) + ' 次'; }
+
+/**
+ * 題目之間的串聯：每題最多指定一題「要先解出」（p.needs）。只提醒，不擋送審。
+ * 看的是題目內容有沒有相依，和玩法（自由選題／一題接一題）無關。
+ */
+function checkChains_(c, puzzles, s, mode) {
+  var at = {};
+  puzzles.forEach(function (p, i) { at[p.id] = i; });
+  var no = function (i) { return '第 ' + (i + 1) + ' 題'; };
+  var isMiddle = {}, loops = {}, chains = [];
+  puzzles.forEach(function (p, i) {
+    if (!p.needs) return;
+    if (at[p.needs] === undefined) { chk_(c, 'warn', no(i) + '要先解出的那一題已經不在這間密室裡'); return; }
+    isMiddle[p.needs] = true;
+    if (mode === 'linear' && at[p.needs] > i) chk_(c, 'warn', no(i) + '要先解出' + no(at[p.needs]) + '，但它排在後面，請調整題目順序');
+  });
+  puzzles.forEach(function (p, i) {
+    var path = [], j = i;
+    while (j !== undefined && path.indexOf(j) < 0) { path.unshift(j); j = puzzles[j].needs ? at[puzzles[j].needs] : undefined; }
+    if (j !== undefined) { if (j === i) loops[path.slice().sort(function (x, y) { return x - y; }).join()] = true; return; }
+    if (!isMiddle[p.id]) chains.push(path); // 只看每一串的最後一題，同一串不重複提醒
+  });
+  Object.keys(loops).forEach(function (k) {
+    chk_(c, 'warn', k.split(',').map(function (x) { return no(Number(x)); }).join('、') + '互相要求對方先解出，玩家會無法開始');
+  });
+  if (s.maxChain > 0) chains.forEach(function (path) {
+    if (path.length > s.maxChain) chk_(c, 'warn', '有 ' + path.length + ' 題依序串聯（' + path.map(no).join(' → ') + '），超過 ' + s.maxChain + ' 題；前面卡住，後面就都玩不到');
+  });
+}
+
 function checkRoom_(room, puzzles, s, members, deep) {
   var c = [];
   if (!String(room.title || '').trim()) chk_(c, 'err', '密室名稱還沒填');
@@ -991,7 +1034,9 @@ function checkRoom_(room, puzzles, s, members, deep) {
     var name = '第 ' + (i + 1) + ' 題「' + (p.title || '未命名') + '」';
     if (errs) chk_(c, 'err', name + '還有 ' + errs + ' 項沒完成');
     else if (warns) chk_(c, 'warn', name + '有 ' + warns + ' 項提醒');
+    if (tooManyTransforms_(p, s)) chk_(c, 'warn', name + '要轉譯 ' + transformsText_(p) + '，超過 ' + s.maxTransforms + ' 次');
   });
+  checkChains_(c, puzzles, s, modeOf_(room));
 
   if (room.kind === 'group' && members.length) {
     var count = {};
@@ -1032,7 +1077,7 @@ function checkRoom_(room, puzzles, s, members, deep) {
 }
 
 /**
- * 完成度（給管理頁「完成度一覽」）：只算紅燈（必填）項目，和檢核用同一套規則。
+ * 完成度（管理頁「完成度一覽」、各組自己的完成度卡片共用）：只算紅燈（必填）項目，和檢核用同一套規則。
  * 每題 9 項（老師題 10 項），密室資訊 5 項（學生組再加心智圖）；密室資訊占 20%、題目占 80%。
  * 每位組員至少算「每人至少幾題」格，還沒出的題以 0 分計；一人多出的題目不會補到別人的空格上。
  */
@@ -2657,6 +2702,12 @@ function maskNames_(text, map, others) {
   return s;
 }
 
+/** 這題的答案（含中途答案）剛好含有某個名字時，那個名字在這題裡是題目內容，不能遮，否則 AI 看不懂 */
+function answerWords_(p, names) {
+  var ans = splitAnswers_(p.answer).concat((p.steps || []).map(function (x) { return String(x.checkpoint || '').trim(); }));
+  return names.filter(function (n) { return ans.some(function (x) { return x.indexOf(n) >= 0; }); });
+}
+
 function packContent_(p, mask) {
   var gateNote = function (b) { var k = Math.floor(Number(b.after) || 0); return k > 0 ? '（答對第 ' + k + ' 步後才出現）' : ''; };
   return (p.blocks || []).map(function (b) {
@@ -2686,12 +2737,15 @@ function adminAnalysisPack(code, roomId) {
     if (nm && !designers[nm]) designers[nm] = '〔設計者' + (++n) + '〕';
   });
   var others = namesToMask_();
-  var mask = function (t) { return maskNames_(t, designers, others); };
+  var maskAll = function (t) { return maskNames_(t, designers, others); };
   var packId = 'pk' + nowMs_().toString(36) + randCode_(3).toLowerCase();
   var keys = {};
   var puzzles = d.perPuzzle.map(function (s, idx) {
     var snapP = d._puzzles[idx];
     var cur = current[snapP.id] || {};
+    var keep = answerWords_(snapP, others);
+    var othersHere = others.filter(function (n) { return keep.indexOf(n) < 0; });
+    var mask = function (t) { return maskNames_(t, designers, othersHere); };
     var key = (s.vault ? 'V' : 'P') + s.no;
     keys[key] = s.id;
     return {
@@ -2723,11 +2777,11 @@ function adminAnalysisPack(code, roomId) {
     instructions: ANALYSIS_INSTRUCTIONS,
     outputFormat: analysisResultTemplate_(packId, Object.keys(keys)),
     room: {
-      title: mask(room.title), plays: d.plays, escaped: d.escaped, avgEscapeMin: d.avgEscapeMin,
-      timeLimitMin: d.timeLimitMin, mode: d.mode, ruleFlags: d.roomFlags.map(function (x) { return x.level + '：' + mask(x.msg); })
+      title: maskAll(room.title), plays: d.plays, escaped: d.escaped, avgEscapeMin: d.avgEscapeMin,
+      timeLimitMin: d.timeLimitMin, mode: d.mode, ruleFlags: d.roomFlags.map(function (x) { return x.level + '：' + maskAll(x.msg); })
     },
     puzzles: puzzles,
-    feedback: d.comments.map(mask)
+    feedback: d.comments.map(maskAll)
   };
   var stamp = Utilities.formatDate(new Date(), 'Asia/Taipei', 'yyyyMMdd-HHmm');
   return { fileName: ('分析包-' + (room.groupName || room.title) + '-' + stamp + '.json').replace(/[\\\/:*?"<>|]/g, '_'), pack: pack };

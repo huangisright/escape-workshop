@@ -3,7 +3,7 @@ const { load } = require('./load');
 
 function fullPuzzle(over) {
   return Object.assign({
-    title: '題目', kind: 'digital', estMinutes: 5,
+    title: '題目', kind: 'digital', estMinutes: 5, transforms: '1',
     steps: [
       { get: '一張地圖', act: '找出年份', result: '年份', checkpoint: '' },
       { get: '年份', act: '換成密碼', result: '密碼', checkpoint: '' }
